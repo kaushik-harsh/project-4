@@ -1,0 +1,105 @@
+#!/bin/bash
+set -euxo pipefail
+
+dnf update -y
+dnf install -y httpd php php-pgsql postgresql15 jq
+systemctl enable --now httpd
+
+mkdir -p /etc/webapp
+chmod 700 /etc/webapp
+
+SECRET_JSON="$(aws secretsmanager get-secret-value \
+  --region ' ${region} ' \
+  --secret-id ' ${db_secret_arn} ' \
+  --query SecretString --output text)"
+
+DB_USER="$(echo "$SECRET_JSON" | jq -r '.username')"
+DB_PASSWORD="$(echo "$SECRET_JSON" | jq -r '.password')"
+unset SECRET_JSON
+
+cat > /etc/webapp/config.php <<PHP
+<?php
+define('DB_HOST', ' ${db_host} ');
+define('DB_PORT', ' ${db_port} ');
+define('DB_NAME', ' ${db_name} ');
+define('DB_USER', getenv('WEBAPP_DB_USER'));
+define('DB_PASSWORD', getenv('WEBAPP_DB_PASSWORD'));
+PHP
+chown root:apache /etc/webapp/config.php
+chmod 640 /etc/webapp/config.php
+
+cat > /etc/sysconfig/webapp <<'ENV'
+WEBAPP_DB_USER="$DB_USER"
+WEBAPP_DB_PASSWORD="$DB_PASSWORD"
+ENV
+chown root:apache /etc/sysconfig/webapp
+chmod 640 /etc/sysconfig/webapp
+
+cat > /etc/httpd/conf.d/webapp-env.conf <<'APACHE'
+SetEnvIf Request_URI ".*" WEBAPP_ENV=1
+PassEnv WEBAPP_DB_USER
+PassEnv WEBAPP_DB_PASSWORD
+APACHE
+
+# Apache does not automatically import /etc/sysconfig/webapp. Load the
+# protected environment file through a small systemd drop-in.
+mkdir -p /etc/systemd/system/httpd.service.d
+cat > /etc/systemd/system/httpd.service.d/webapp.conf <<'SYSTEMD'
+[Service]
+EnvironmentFile=/etc/sysconfig/webapp
+SYSTEMD
+systemctl daemon-reload
+systemctl restart httpd
+
+cat > /var/www/html/index.php <<'PHP'
+<?php
+require '/etc/webapp/config.php';
+header('Content-Type: text/html; charset=utf-8');
+
+$escape = function ($value) {
+    return "'" . str_replace(["\\", "'"], ["\\\\", "\\'"], $value) . "'";
+};
+$conn_string =
+    "host=" . $escape(DB_HOST) .
+    " port=" . $escape(DB_PORT) .
+    " dbname=" . $escape(DB_NAME) .
+    " user=" . $escape(DB_USER) .
+    " password=" . $escape(DB_PASSWORD) .
+    " sslmode=require connect_timeout=5";
+
+$db = @pg_connect($conn_string);
+if (!$db) {
+    http_response_code(503);
+    echo "Database connection is not ready. Please retry.";
+    exit;
+}
+pg_query($db, "CREATE TABLE IF NOT EXISTS visits (id BIGSERIAL PRIMARY KEY, visited_at TIMESTAMPTZ NOT NULL DEFAULT NOW())");
+pg_query($db, "INSERT INTO visits DEFAULT VALUES");
+$result = pg_query($db, "SELECT COUNT(*) AS total FROM visits");
+$row = pg_fetch_assoc($result);
+$instance_id = @file_get_contents('http://169.254.169.254/latest/meta-data/instance-id', false, stream_context_create([
+    'http' => ['timeout' => 1],
+    'header' => "X-aws-ec2-metadata-token: " . (function () {
+        $opts = ['http' => ['method' => 'PUT', 'header' => "X-aws-ec2-metadata-token-ttl-seconds: 21600"]];
+        return @file_get_contents('http://169.254.169.254/latest/api/token', false, stream_context_create($opts)) ?: '';
+    })()
+]));
+?>
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Database-backed app</title></head>
+<body>
+  <h1>It works!</h1>
+  <p>Total page visits recorded in PostgreSQL: <strong><?= htmlspecialchars($row['total']) ?></strong></p>
+  <p>Serving EC2 instance: <code><?= htmlspecialchars($instance_id ?: 'metadata unavailable') ?></code></p>
+  <p>Refresh this page to add another visit.</p>
+</body>
+</html>
+PHP
+
+cat > /var/www/html/health <<'HEALTH'
+ok
+HEALTH
+
+chown -R apache:apache /var/www/html
+systemctl restart httpd
