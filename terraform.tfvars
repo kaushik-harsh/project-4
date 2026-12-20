@@ -1,0 +1,11 @@
+aws_region          = "ap-southeast-2"
+project_name        = "db-webapp"
+enable_nat_gateway  = true
+instance_type       = "t3.micro"
+min_size            = 2
+desired_capacity    = 2
+max_size             = 4
+db_instance_class   = "db.t3.micro"
+db_name             = "appdb"
+db_username         = "appadmin"
+rds_multi_az        = false
